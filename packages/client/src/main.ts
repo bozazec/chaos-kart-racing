@@ -1,10 +1,17 @@
 import * as THREE from "three";
-import { buildTrackById, characterById, cleanCharacter, cleanTrackId, Cosmetic, Phase, SPECIAL_CD, trackDef, trackTiles, type Track } from "@kart/shared";
-import { buildItemBox, buildKartMesh, loadHeadArt, loadKartModel, buildDrone, buildExplosion, buildMissile, buildOil, buildTrackMesh, makeNameplate, makeXpPop, setKartEffects, updateKartLook } from "./scene";
+import { buildTrackById, characterById, cleanCharacter, cleanTrackId, Cosmetic, nearestOnTrack, Phase, SPECIAL_CD, trackDef, type Track } from "@kart/shared";
+import { buildItemBox, buildKartMesh, loadHeadArt, buildDrone, buildMissile, buildOil, makeNameplate, makeXpPop, setKartEffects } from "./scene";
+import { Graphics, quality } from "./gfx";
+import { buildCircuit, buildGround, buildHills, Grass, groundUniforms } from "./circuit";
+import { animateKart, kartSpeed, kartSteer } from "./kartmodel";
+import { Particles } from "./particles";
 import { buildScenery } from "./scenery";
-import { buildKitProps, buildKitRoad, kitReady, loadProps } from "./props";
+import { buildProps } from "./props";
+import { Cancelled, compileSteps, drawSteps, runSteps, shadersReady, textureSteps, uniformSteps, type Steps } from "./loading";
+import { texturesLoaded } from "./materials";
+import type { Forest } from "./vegetation";
 import { Minimap } from "./minimap";
-import type { Session } from "./session";
+import type { RenderKart, Session } from "./session";
 import { HostSession } from "./net/host";
 import { ClientSession } from "./net/client";
 import { requestReset } from "./input";
@@ -22,44 +29,92 @@ import { askName, createHome, createRoomUI, injectStyles, ITEM_INFO, safeGet, sa
 let track: Track = buildTrackById(0);
 
 injectStyles();
-// Phones: no MSAA and a lower pixel-ratio cap. Frame time is also watched below and resolution is lowered if needed.
-const renderer = new THREE.WebGLRenderer({ antialias: !isTouchDevice, powerPreference: "high-performance" });
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.3, 2600);
+const gfx = new Graphics(scene, camera);
+const renderer = gfx.renderer;
+// Lower pixel-ratio cap on phones. Frame time is also watched below; resolution, then quality, drop if needed.
 const maxRatio = isTouchDevice ? 1.5 : 2;
 let pixelRatio = Math.min(devicePixelRatio, maxRatio);
-renderer.setPixelRatio(pixelRatio);
-renderer.setSize(innerWidth, innerHeight);
+gfx.resize(innerWidth, innerHeight, pixelRatio);
 document.body.appendChild(renderer.domElement);
-
-const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x87ceeb);
-scene.fog = new THREE.Fog(0x87ceeb, 120, 400);
-const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.1, 800);
-const hemi = new THREE.HemisphereLight(0xffffff, 0x445566, 1.3);
-scene.add(hemi);
-const sun = new THREE.DirectionalLight(0xffffff, 1.2);
-sun.position.set(50, 100, 30);
-scene.add(sun);
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(2000, 2000), new THREE.MeshStandardMaterial({ color: 0x4a8f3a }));
-ground.rotation.x = -Math.PI / 2;
-scene.add(ground);
+const particles = new Particles(scene);
 
 // ---- track scene: rebuilt whenever the room's track changes ----
 const minimap = new Minimap();
 if (isTouchDevice) minimap.compact(true);
 let trackGroup: THREE.Group | null = null;
+let grass: Grass | null = null;
+let forest: Forest | null = null;
+let night = false;
 let boxMeshes: THREE.Group[] = []; // item boxes live on the track; the session says which are available
 let shownTrack = -1;
-function applyTrack(id: number) {
+let loading = false; // the 3D view is behind the loading cover and isn't drawn
+let loadRun = 0;
+const uploaded = new Set<THREE.Texture>(); // pictures already on the graphics card
+let startWhenReady: (() => void) | null = null; // "Start race" pressed while the track was still loading
+
+const cover = document.createElement("div");
+cover.style.cssText = "position:fixed;inset:0;pointer-events:none;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:10px;padding-bottom:max(28px,env(safe-area-inset-bottom));box-sizing:border-box;background:radial-gradient(circle at 50% 35%,#24406b,#0b1222 75%);color:#fff;font:700 20px system-ui,sans-serif;text-shadow:0 1px 3px #000;transition:opacity .35s";
+const coverText = document.createElement("div");
+const coverBar = document.createElement("div");
+coverBar.style.cssText = "width:min(320px,60vw);height:8px;border-radius:4px;background:rgba(255,255,255,.2);overflow:hidden";
+const coverFill = document.createElement("div");
+coverFill.style.cssText = "width:100%;height:100%;border-radius:4px;background:#ffd23f;transform-origin:left;transform:scaleX(0);transition:transform .25s";
+coverBar.append(coverFill);
+cover.append(coverText, coverBar);
+document.body.appendChild(cover);
+const progress = (f: number) => (coverFill.style.transform = `scaleX(${f})`);
+
+/** Everything standing on the track, built in small steps. */
+function* buildTrackGroup(t: Track, def: ReturnType<typeof trackDef>): Steps<{ group: THREE.Group; grass: Grass; forest: Forest }> {
+  const dark = !!def.theme.glow;
+  const group = yield* buildCircuit(t, def.theme);
+  const s = yield* buildScenery(t, def.scenery, dark);
+  const lawn = new Grass();
+  yield* lawn.grow(t, def.theme);
+  const xs = t.points.map((p) => p.x);
+  const zs = t.points.map((p) => p.z);
+  group.add(buildGround(def.theme));
+  yield;
+  group.add(buildHills((Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...zs) + Math.max(...zs)) / 2, def.theme));
+  yield;
+  group.add(s.group, yield* buildProps(t, dark, def.startSign), lawn.group);
+  return { group, grass: lawn, forest: s.forest };
+}
+
+/** One of everything that can turn up mid-race, so that nothing has to be prepared while driving. */
+function raceExtras() {
+  const g = new THREE.Group();
+  const kart = buildKartMesh(0); // brings its shield, confusion ring and ice along
+  kart.add(makeNameplate("", 0));
+  g.add(buildMissile(), buildDrone(), buildOil(), buildItemBox(), kart);
+  g.position.set(track.points[0]!.x, -40, track.points[0]!.z);
+  return g;
+}
+
+/** Switches to a track. The rules (sim, minimap) switch at once; the 3D view follows when it has loaded. */
+async function applyTrack(id: number): Promise<void> {
+  const run = ++loadRun;
+  const alive = () => run === loadRun;
   const def = trackDef(id);
   track = buildTrackById(id);
   shownTrack = id;
-  if (trackGroup) scene.remove(trackGroup);
+  night = !!def.theme.glow;
+  loading = true;
+  coverText.textContent = `Loading ${track.name}…`;
+  cover.style.opacity = "1";
+  progress(0.05);
+  if (trackGroup) {
+    scene.remove(trackGroup);
+    // materials and textures are shared between tracks; the geometry is not
+    trackGroup.traverse((o) => {
+      if ((o as THREE.InstancedMesh).isInstancedMesh) (o as THREE.InstancedMesh).dispose();
+      (o as THREE.Mesh).geometry?.dispose();
+    });
+  }
+  trackGroup = grass = forest = null;
   for (const m of boxMeshes) scene.remove(m);
-  trackGroup = buildTrackMesh(track, def.theme, kitReady());
-  if (kitReady()) trackGroup.add(buildKitRoad(trackTiles(id), def.tile));
-  trackGroup.add(buildScenery(track, def.scenery, !!def.theme.glow));
-  trackGroup.add(buildKitProps(track, !!def.theme.glow, def.startSign));
-  scene.add(trackGroup);
   boxMeshes = track.itemBoxes.map((b) => {
     const m = buildItemBox();
     m.position.x = b.x;
@@ -67,17 +122,55 @@ function applyTrack(id: number) {
     scene.add(m);
     return m;
   });
-  scene.background = new THREE.Color(def.theme.sky);
-  scene.fog = new THREE.Fog(def.theme.fog, 120, def.theme.glow ? 320 : 400);
-  (ground.material as THREE.MeshStandardMaterial).color.setHex(def.theme.ground);
-  hemi.intensity = def.theme.glow ? 0.75 : 1.3; // night track
-  sun.intensity = def.theme.glow ? 0.4 : 1.2;
   minimap.setTrack(track);
   camInit = false; // don't swoop the camera across the map
+  const extras = raceExtras();
+  try {
+    const sky = gfx.setSky(def.scenery, night);
+    const built = await runSteps(buildTrackGroup(track, def), alive);
+    progress(0.3);
+    await sky; // its light is part of every shader
+    if (!alive()) return;
+    progress(0.4);
+    const roots = [built.group, extras, scene];
+    await runSteps(compileSteps(renderer, roots, scene, camera, gfx.targets()), alive);
+    progress(0.5);
+    await texturesLoaded();
+    if (!alive()) return;
+    progress(0.65);
+    await runSteps(textureSteps(renderer, roots, uploaded), alive, renderer);
+    progress(0.75);
+    await shadersReady(renderer, alive);
+    await runSteps(uniformSteps(renderer), alive);
+    progress(0.85);
+    scene.add(built.group, extras);
+    trackGroup = built.group;
+    gfx.follow(track.points[0]!.x, track.points[0]!.z, track.spawn.heading);
+    await runSteps(drawSteps(scene, () => gfx.renderHidden()), alive, renderer);
+    ({ grass, forest } = built);
+    progress(1);
+  } catch (e) {
+    if (e instanceof Cancelled) return;
+    console.error("track failed to load completely", e);
+  } finally {
+    scene.remove(extras);
+    if (alive()) {
+      loading = false;
+      cover.style.opacity = "0";
+      const go = startWhenReady;
+      startWhenReady = null;
+      go?.();
+    }
+  }
+}
+/** Runs `go` now, or as soon as the track is there: nobody should miss the start behind a loading screen. */
+function whenLoaded(go: () => void) {
+  if (!loading) return go();
+  startWhenReady = go;
+  coverText.textContent = `Loading ${track.name}… the race starts when it's ready`;
 }
 const objMeshes = new Map<number, THREE.Object3D>();
 const objLast = new Map<number, { x: number; z: number; type: number; y: number }>();
-const blasts: THREE.Mesh[] = [];
 const xpPops: THREE.Sprite[] = [];
 const DRONE_Y = 6.5; // about 5 car heights above the track
 
@@ -110,7 +203,7 @@ const banner = document.createElement("div");
 banner.style.cssText = "position:fixed;left:0;right:0;bottom:18%;display:none;justify-content:center;color:#fff;font:700 40px system-ui,sans-serif;text-shadow:0 2px 6px #000;text-align:center;white-space:pre;pointer-events:none";
 document.body.appendChild(banner);
 // rear-view mirror: second camera into a scissored strip at the top centre of the screen
-const rearCam = new THREE.PerspectiveCamera(60, 3.4, 0.1, 500);
+const rearCam = new THREE.PerspectiveCamera(60, 3.4, 0.3, 1500);
 const mirrorBox = document.createElement("div");
 mirrorBox.style.cssText = "position:fixed;top:10px;display:none;box-sizing:border-box;border:3px solid rgba(255,255,255,.75);border-radius:14px;box-shadow:0 2px 10px rgba(0,0,0,.6);pointer-events:none;color:rgba(255,255,255,.8);font:700 10px system-ui,sans-serif;letter-spacing:1px;padding:2px 8px";
 mirrorBox.textContent = "REAR";
@@ -140,7 +233,7 @@ const toastXp = initProgressHud(
     const key = `${character}|${c.id}`;
     const have = storeThumbs.get(key);
     if (have) return have;
-    await Promise.all([loadKartModel(), loadHeadArt(character)]);
+    await loadHeadArt(character);
     const url = renderCosmeticThumb(renderer, c.bit, character);
     if (url) storeThumbs.set(key, url);
     return url;
@@ -184,10 +277,12 @@ document.body.appendChild(wrongWay);
 let wrongT = 0;
 
 const camPos = new THREE.Vector3();
+const camTarget = new THREE.Vector3();
+let camHeading = 0;
 let camInit = false;
 let session: Session | null = null;
 // test/debug hook
-const debug: Record<string, unknown> = { get track() { return track; }, get session() { return session; } };
+const debug: Record<string, unknown> = { get track() { return track; }, get session() { return session; }, get scene() { return scene; }, get loading() { return loading; }, camera, applyTrack, info: () => ({ ...renderer.info.render, quality: quality(), pixelRatio }) };
 (window as unknown as Record<string, unknown>).__kart = debug;
 // Admin tools for testing, in `pnpm dev` and in builds made with VITE_ADMIN=1 only (a normal build has none of this):
 //   console:  __kart.admin.coins(500)   __kart.admin.xp(2000)   __kart.admin.clearItems()   (negative numbers take away)
@@ -214,14 +309,12 @@ if (import.meta.env.DEV || import.meta.env.VITE_ADMIN === "1") {
     history.replaceState(null, "", url);
   });
 }
-applyTrack(0);
-// kit props load in the background; rebuild the scene dressing once they are in
-void loadProps().then(() => applyTrack(shownTrack));
+void applyTrack(cleanTrackId(Number(safeGet("kart.track"))));
 
 const roomUI = createRoomUI({
-  startRace: () => session?.startRace?.(),
+  startRace: () => whenLoaded(() => session?.startRace?.()),
   toLobby: () => session?.toLobby?.(),
-  restart: () => session?.restart?.(),
+  restart: () => whenLoaded(() => session?.restart?.()),
   setCharacter: (id) => {
     session?.setCharacter?.(id);
     safeSet("kart.char", String(id));
@@ -240,7 +333,6 @@ const home = createHome({
 home.show();
 
 async function start(kind: "solo" | "host" | "join", o: { name: string; character: number; roomName?: string; code?: string }) {
-  await Promise.all([loadKartModel(), loadProps()]);
   home.error(kind === "solo" ? "" : "connecting…");
   const cosmetics = activeCosmetics();
   sentCos = cosmetics;
@@ -256,7 +348,6 @@ async function start(kind: "solo" | "host" | "join", o: { name: string; characte
     leaveBtn.style.display = "block";
     resetBtn.style.display = "block";
     restartBtn.style.display = session.restart ? "block" : "none";
-    setTouchControlsVisible(true);
     document.title = kind === "host" ? "Hosting · Kart" : "Kart";
   } catch (e) {
     session?.dispose();
@@ -269,6 +360,7 @@ function leave() {
   if (!session) return;
   session.dispose();
   session = null;
+  startWhenReady = null;
   for (const m of karts.values()) scene.remove(m);
   karts.clear();
   kartChar.clear();
@@ -338,18 +430,21 @@ function adaptResolution(dtMs: number) {
     fastFrames++;
     slowFrames = Math.max(0, slowFrames - 1);
   }
-  const next = slowFrames > 120 ? Math.max(0.6, pixelRatio * 0.8) : fastFrames > 600 ? Math.min(Math.min(devicePixelRatio, maxRatio), pixelRatio * 1.15) : pixelRatio;
+  const next = slowFrames > 120 ? Math.max(0.75, pixelRatio * 0.8) : fastFrames > 600 ? Math.min(Math.min(devicePixelRatio, maxRatio), pixelRatio * 1.15) : pixelRatio;
   if (next !== pixelRatio) {
     pixelRatio = next;
-    renderer.setPixelRatio(pixelRatio);
-    renderer.setSize(innerWidth, innerHeight);
+    gfx.resize(innerWidth, innerHeight, pixelRatio);
     slowFrames = fastFrames = 0;
+  } else if (slowFrames > 120) {
+    // already at the lowest resolution: take a quality level off instead
+    slowFrames = 0;
+    if (gfx.lower() && quality() === "low" && grass) grass.group.visible = false;
   }
 }
 function frame(now: number) {
   requestAnimationFrame(frame);
   const dt = Math.min(0.1, (now - lastFrame) / 1000);
-  if (session) adaptResolution(now - lastFrame);
+  if (session && !loading) adaptResolution(now - lastFrame);
   lastFrame = now;
   if (session?.closedReason) {
     const reason = session.closedReason;
@@ -358,7 +453,7 @@ function frame(now: number) {
   }
   if (session) {
     session.update(now);
-    if (session.trackId() !== shownTrack) applyTrack(session.trackId());
+    if (session.trackId() !== shownTrack) void applyTrack(session.trackId());
     // bought something / an item ran out: tell the room
     const myCos = activeCosmetics();
     if (myCos !== sentCos) {
@@ -411,6 +506,7 @@ function frame(now: number) {
         const prop = m.userData.prop as THREE.Object3D | undefined;
         if (prop) prop.rotation.z += 1.5;
       }
+      if (o.type === 3) particles.exhaust(`o${o.id}`, o.x - Math.sin(m.rotation.y) * 1.3, 0.9, o.z - Math.cos(m.rotation.y) * 1.3, 0, 0, dt, true);
       objLast.set(o.id, { x: o.x, z: o.z, type: o.type, y: o.type === 5 ? DRONE_Y : 0.9 });
     }
     for (let i = xpPops.length - 1; i >= 0; i--) {
@@ -434,16 +530,6 @@ function frame(now: number) {
         xpPops.splice(i, 1);
       }
     }
-    for (let i = blasts.length - 1; i >= 0; i--) {
-      const b = blasts[i]!;
-      const a = (b.userData.age += dt);
-      b.scale.setScalar(0.6 + a * 9);
-      (b.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.9 - a * 2.2);
-      if (a > 0.4) {
-        scene.remove(b);
-        blasts.splice(i, 1);
-      }
-    }
     for (const [id, m] of objMeshes) {
       if (!seen.has(id)) {
         scene.remove(m);
@@ -451,10 +537,7 @@ function frame(now: number) {
         const gone = objLast.get(id);
         if (gone && (gone.type === 3 || gone.type === 5)) {
           // missile/drone is gone: it hit something
-          const b = buildExplosion();
-          b.position.set(gone.x, gone.type === 5 ? 1.5 : gone.y, gone.z);
-          scene.add(b);
-          blasts.push(b);
+          particles.explosion(gone.x, gone.type === 5 ? 1.2 : gone.y, gone.z);
         }
         objLast.delete(id);
       }
@@ -464,6 +547,8 @@ function frame(now: number) {
       m.position.set(k.x, 0, k.z);
       m.rotation.y = k.heading;
       setKartEffects(m, k, t);
+      animateKart(m, dt);
+      kartParticles(k, m, dt);
       cosFx.update(k.slot, m, info.get(k.slot)?.cos ?? 0, rv.phase, t, dt);
       // floating portrait + name (hidden on your own kart: it would sit in your camera)
       const pi = info.get(k.slot);
@@ -518,14 +603,25 @@ function frame(now: number) {
     minimap.show(true);
     minimap.update(rendered.map((k) => ({ x: k.x, z: k.z, color: "#" + characterById(kartChar.get(k.slot) ?? 0).color.toString(16).padStart(6, "0"), me: k.slot === session!.mySlot })));
     if (focus) {
-      const fx = Math.sin(focus.heading);
-      const fz = Math.cos(focus.heading);
+      // the camera swings round after the kart rather than with it: a key press turns the kart at full rate at once
+      const swing = Math.atan2(Math.sin(focus.heading - camHeading), Math.cos(focus.heading - camHeading));
+      camHeading = camInit ? camHeading + swing * (1 - Math.exp(-7 * dt)) : focus.heading;
+      const fx = Math.sin(camHeading);
+      const fz = Math.cos(camHeading);
       const target = new THREE.Vector3(focus.x - fx * 9, 4.5, focus.z - fz * 9);
       if (!camInit) {
         camPos.copy(target);
+        camTarget.copy(target);
         camInit = true;
       }
-      camPos.lerp(target, 1 - Math.exp(-6 * dt));
+      // Exact follow for a target moving steadily during the frame. A plain lerp trails by a different distance when
+      // a frame takes longer, which shows as a bump at speed.
+      if (dt > 0) {
+        const k = 6;
+        const lag = target.clone().sub(camTarget).divideScalar(k * dt);
+        camPos.sub(camTarget).add(lag).multiplyScalar(Math.exp(-k * dt)).add(target).sub(lag);
+        camTarget.copy(target);
+      }
       camera.position.copy(camPos);
       camera.lookAt(focus.x + fx * 5, 1, focus.z + fz * 5);
       const fov = boosting ? 80 : 65;
@@ -536,10 +632,11 @@ function frame(now: number) {
     }
 
     mirrorFocus = focus;
-    for (const km of karts.values()) updateKartLook(km, camera.position);
     roomUI.update(rv, { mySlot: session.mySlot, isHost: session.isHost, code: session.roomCode });
     const h = session.hud();
     const st = h.me;
+    // joystick, item and special buttons: only while driving. They come up with the countdown, so thumbs are in place at GO.
+    setTouchControlsVisible(!!st && !rv.waiting && (rv.phase === Phase.Countdown || rv.phase === Phase.Race));
     const heldItem = st && !rv.waiting && rv.phase === Phase.Race ? st.item : -1;
     if (heldItem !== itemShown) {
       itemShown = heldItem;
@@ -608,9 +705,45 @@ function frame(now: number) {
       banner.textContent = `Finished! ${h.raceTime.toFixed(2)} s`;
     } else banner.style.display = "none";
   }
-  renderer.render(scene, camera);
+  // home screen: a slow flight around the start of the circuit
+  if (!session) {
+    const p = track.points[0]!;
+    const a = now / 14000;
+    camera.position.set(p.x + Math.sin(a) * 34, 11, p.z + Math.cos(a) * 34);
+    camera.lookAt(p.x, 3, p.z);
+  }
+  if (loading) {
+    mirrorBox.style.display = "none";
+    return;
+  }
+  const view = debug.view as number[] | undefined; // console: __kart.view = [camX, camY, camZ, lookX, lookY, lookZ]
+  if (view) {
+    camera.position.set(view[0]!, view[1]!, view[2]!);
+    camera.lookAt(view[3]!, view[4]!, view[5]!);
+  }
+  const eye = mirrorFocus && session ? mirrorFocus : { x: track.points[0]!.x, z: track.points[0]!.z, heading: track.spawn.heading };
+  gfx.follow(eye.x, eye.z, eye.heading);
+  groundUniforms.uTime.value = now / 1000;
+  grass?.update(camera.position);
+  forest?.update(camera.position);
+  particles.update(dt, innerHeight * pixelRatio);
+  gfx.render(dt);
   renderMirror();
 }
+/** Smoke, dust and flames that follow from what a kart is doing. */
+function kartParticles(k: RenderKart, m: THREE.Group, dt: number) {
+  const v = Math.abs(kartSpeed(m));
+  const [fx, fz] = [Math.sin(k.heading), Math.cos(k.heading)];
+  const light = night ? 0.25 : 1;
+  const hit = nearestOnTrack(track, k.x, k.z, trackHint.get(k.slot) ?? 0, trackHint.has(k.slot) ? 15 : track.points.length >> 1);
+  trackHint.set(k.slot, hit.idx);
+  if (hit.dist > track.halfWidth * 3) trackHint.delete(k.slot); // teleported: search the whole lap next time
+  const dirt = hit.dist > track.halfWidth + 0.4 && v > 6;
+  const slide = k.stunned ? v > 2 : Math.abs(kartSteer(m)) > 0.36 && v > 24;
+  if (dirt || slide) for (const s of [-1, 1]) particles.tyreSmoke(`${k.slot}t${s}`, k.x - fx + fz * s * 0.95, k.z - fz - fx * s * 0.95, dt, dirt, light);
+  if (k.boosting) for (const s of [-1, 1]) particles.exhaust(`${k.slot}e${s}`, k.x - fx * 1.65 + fz * s * 0.32, 0.6, k.z - fz * 1.65 - fx * s * 0.32, fx * v * 0.75, fz * v * 0.75, dt);
+}
+const trackHint = new Map<number, number>();
 let mirrorFocus: { x: number; z: number; heading: number; slot?: number } | null = null;
 function renderMirror() {
   const f = session ? mirrorFocus : null;
@@ -628,6 +761,8 @@ function renderMirror() {
   rearCam.updateProjectionMatrix();
   const own = karts.get(f.slot ?? session!.mySlot); // the kart the camera follows: don't film its insides
   if (own) own.visible = false;
+  if (grass) grass.group.visible = false; // too small to see in the mirror
+  particles.viewHeight(r.h * pixelRatio);
   renderer.autoClear = false;
   renderer.setScissorTest(true);
   renderer.setViewport(r.x, innerHeight - r.y - r.h, r.w, r.h);
@@ -638,11 +773,12 @@ function renderMirror() {
   renderer.setViewport(0, 0, innerWidth, innerHeight);
   renderer.autoClear = true;
   if (own) own.visible = true;
+  if (grass) grass.group.visible = quality() !== "low";
 }
 requestAnimationFrame(frame);
 
 addEventListener("resize", () => {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
-  renderer.setSize(innerWidth, innerHeight);
+  gfx.resize(innerWidth, innerHeight, pixelRatio);
 });

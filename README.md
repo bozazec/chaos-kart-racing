@@ -33,17 +33,24 @@ Phone on the same Wi-Fi: `http://<laptop-ip>:5173` (touch controls appear automa
 ## Tracks
 Four tracks live in `shared/src/track.ts` (`TRACKS`): Belgrade (1.9 km), Budapest (2.7 km), Skopje (2.9 km, night), Niš (1.8 km, with the fortress, Bubanj fists and Skull Tower). Each is
 a string of Kenney road pieces (`layout`, see `shared/src/layout.ts`: `F` straight, `l`/`r` radius-1.5 corner, `L`/`R` radius-2.5
-corner) and a tile size in metres; the physics centreline and the rendered tiles both come from that string. Each has its own
+corner) and a tile size in metres; the physics centreline and the rendered road both come from that string. Each has its own
 road width, lap count and theme (sky, ground, road, kerbs). The host picks the track in the lobby and everyone's
 client rebuilds it. Tests check every track is a closed loop that never crosses itself, never turns tighter than the
 road is wide, and can be driven through all laps. Do not edit published control points: all peers must build the
 same track. A mini map (bottom right) shows the track and every driver.
 
-Karts use the character roster art: each driver's front and back view is cut out of the roster sheet
-(`scripts/extract-kart-art.sh "<sheet.png>"` writes `client/public/art/karts/k{id}{f|b}.png`) and stood up on the
-kart as two double-sided "cardboard" standees. The chase camera sees the back view (head, torso and the emblem on the
-kart's rear); other angles fade to a simple 3D kart in the character's colors (`kart` in `shared/src/characters.ts`).
-Preview all 12 at `http://localhost:5173/gallery.html` (dev server only).
+## Rendering
+Three.js (WebGL 2). Everything visual is built on the client from the track's centreline; nothing here touches the sim.
+- `gfx.ts`: HDR sky lighting, sun and shadows (direction read from the sky image), ACES tone mapping, bloom, quality levels.
+  `?gfx=low|medium|high` forces a level; otherwise desktops start on high, phones on low, and slow machines step down.
+- `circuit.ts`: asphalt, kerbs, gravel, barriers, fences, 3D grass. `scenery.ts`: landmarks, town houses, river, bridges.
+  `vegetation.ts`: trees. `props.ts`: gantry, grandstands, garages, billboards, light masts.
+- `kartmodel.ts`: the kart and the driver's suit; the head uses the roster art. `particles.ts`: smoke, dust, fire.
+- `materials.ts`: scanned materials from `public/textures`, skies from `public/sky` (Poly Haven, CC0). They were fetched with
+  `scripts/fetch-realism-assets.mjs`. `leafcard_*` and `treeboard_*` were rendered from Poly Haven's `island_tree_01`.
+
+Preview all 12 karts at `http://localhost:5173/gallery.html` (dev server only; `?zoom=<id>` for a close-up). In the console,
+`__kart.view = [x, y, z, lookX, lookY, lookZ]` places the camera freely.
 
 ## Dedicated rooms
 ```

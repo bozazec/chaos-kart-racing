@@ -89,8 +89,9 @@ export class HostSession implements Session {
 
   // ---- Session ----
   update(now: number) {
-    // sim is driven by the worker; this only covers the (unlikely) case it is stalled
-    if (this.gh.msSinceUpdate(now) > 100) this.gh.advance(now);
+    // The worker keeps the sim going in a hidden tab, but its messages queue up behind rendering. Catch up here before
+    // every frame, or karts stand still for one frame and jump the next.
+    this.gh.advance(now);
   }
 
   render(now: number): RenderKart[] {

@@ -1,0 +1,2 @@
+Textures in this folder and the skies in ../sky come from Poly Haven (https://polyhaven.com), licence CC0.
+leafcard_* and treeboard_* are renders of the Poly Haven model "island_tree_01" (CC0).

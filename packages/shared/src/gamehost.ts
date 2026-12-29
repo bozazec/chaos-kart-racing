@@ -148,6 +148,8 @@ export class GameHost {
   /** Drive the sim from a wall clock (ms). Runs as many fixed ticks as are due. */
   advance(nowMs: number) {
     if (this.lastUpdate === null) this.lastUpdate = nowMs;
+    // a frame timestamp can be slightly older than the last timer tick: never run the clock backwards
+    nowMs = Math.max(nowMs, this.lastUpdate);
     const gap = nowMs - this.lastUpdate;
     this.gapPeak = Math.max(gap, this.gapPeak * 0.98);
     this.acc += Math.min(0.25, gap / 1000);
@@ -393,7 +395,9 @@ export class GameHost {
   }
 
   renderKarts(nowMs: number): KartRender[] {
-    const a = Math.min(1, Math.max(0, this.acc / TICK_DT + this.msSinceUpdate(nowMs) / 1000 / TICK_DT));
+    // slightly negative when a timer tick ran after this frame's timestamp: carry the motion line backwards instead of
+    // holding still, so every frame shows the kart exactly where it was at that moment
+    const a = Math.min(1, Math.max(-1, this.acc / TICK_DT + this.msSinceUpdate(nowMs) / 1000 / TICK_DT));
     return [...this.karts.values()].map((k) => ({
       slot: k.slot,
       x: lerp(k.prev.x, k.cur.x, a),

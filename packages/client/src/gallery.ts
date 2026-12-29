@@ -3,22 +3,21 @@
 // Karts turn slowly so you see front, side and back views.
 import * as THREE from "three";
 import { CHARACTERS } from "@kart/shared";
-import { loadKartModel, buildKartMesh, makeNameplate, updateKartLook } from "./scene";
+import { buildKartMesh, makeNameplate } from "./scene";
+import { Graphics } from "./gfx";
 
-const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setSize(innerWidth, innerHeight);
-document.body.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x1d2a4a);
-scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.5));
-const sun = new THREE.DirectionalLight(0xffffff, 1.4);
-sun.position.set(30, 60, 40);
-scene.add(sun);
-const floor = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.MeshStandardMaterial({ color: 0x2a3556 }));
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 400);
+const gfx = new Graphics(scene, camera);
+gfx.resize(innerWidth, innerHeight, Math.min(2, devicePixelRatio));
+document.body.appendChild(gfx.renderer.domElement);
+gfx.setSky("belgrade", false);
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.MeshStandardMaterial({ color: 0x55585c, roughness: 0.6 }));
 floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
 scene.add(floor);
 
-await loadKartModel();
+const zoom = Number(new URLSearchParams(location.search).get("zoom")); // ?zoom=<character id>: close-up
 const cols = 4;
 const karts = CHARACTERS.map((c, i) => {
   const k = buildKartMesh(c.id);
@@ -27,18 +26,22 @@ const karts = CHARACTERS.map((c, i) => {
   scene.add(k);
   return k;
 });
-const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 400);
 const fixed = new URLSearchParams(location.search).get("t");
-renderer.setAnimationLoop((now) => {
+gfx.renderer.setAnimationLoop((now) => {
   const t = fixed === null ? now / 1000 : Number(fixed);
   karts.forEach((k, i) => (k.rotation.y = t * 0.6 + i * 0.5));
   camera.position.set(0, 14, 26);
   camera.lookAt(0, 0.5, -2);
-  karts.forEach((k) => updateKartLook(k, camera.position));
-  renderer.render(scene, camera);
+  const z = new URLSearchParams(location.search).has("zoom") ? karts[zoom] : undefined;
+  if (z) {
+    camera.position.set(z.position.x, 2.4, z.position.z + 4.6);
+    camera.lookAt(z.position.x, 0.85, z.position.z);
+  }
+  gfx.follow(0, 0, 0);
+  gfx.render(0.016);
 });
 addEventListener("resize", () => {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
-  renderer.setSize(innerWidth, innerHeight);
+  gfx.resize(innerWidth, innerHeight, Math.min(2, devicePixelRatio));
 });

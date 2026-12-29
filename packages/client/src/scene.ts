@@ -1,118 +1,9 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { characterById, type Track, type TrackTheme } from "@kart/shared";
+import { characterById } from "@kart/shared";
+import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { buildKartBody } from "./kartmodel";
 
-export function buildTrackMesh(track: Track, theme: TrackTheme, roadless = false): THREE.Group {
-  const g = new THREE.Group();
-  const n = track.points.length;
-  const hw = track.halfWidth;
-
-  const ribbon = (half: number, y: number, color: number, glow = false) => {
-    const pos: number[] = [];
-    const idx: number[] = [];
-    for (let i = 0; i <= n; i++) {
-      const a = track.points[i % n]!;
-      const b = track.points[(i + 1) % n]!;
-      const pr = track.points[(i - 1 + n) % n]!;
-      // smoothed tangent
-      let tx = b.x - pr.x;
-      let tz = b.z - pr.z;
-      const l = Math.hypot(tx, tz) || 1;
-      tx /= l;
-      tz /= l;
-      const nx = -tz;
-      const nz = tx;
-      pos.push(a.x + nx * half, y, a.z + nz * half, a.x - nx * half, y, a.z - nz * half);
-      if (i < n) {
-        const k = i * 2;
-        idx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2);
-      }
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-    geo.setIndex(idx);
-    geo.computeVertexNormals();
-    const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, side: THREE.DoubleSide, ...(glow ? { emissive: color, emissiveIntensity: 0.9 } : {}) }));
-    return m;
-  };
-
-  if (!roadless) {
-    g.add(ribbon(hw + 1.2, 0.02, theme.kerb, !!theme.glow)); // kerb/border
-    g.add(ribbon(hw, 0.04, theme.road)); // asphalt
-  }
-
-  // start/finish line
-  const p0 = track.points[0]!;
-  // same smoothed tangent as the ribbon, so the line sits square across the road
-  const pPrev = track.points[n - 1]!;
-  const pNext = track.points[1]!;
-  const lineHeading = Math.atan2(pNext.x - pPrev.x, pNext.z - pPrev.z);
-  const line = new THREE.Mesh(new THREE.PlaneGeometry(hw * 2, 1.5), new THREE.MeshStandardMaterial({ color: 0xffffff }));
-  line.rotation.x = -Math.PI / 2; // lay flat; the z spin (applied first, in the plane) then aims the long side across the road
-  line.rotation.z = lineHeading;
-  line.position.set(p0.x, 0.09, p0.z);
-  g.add(line);
-
-  // checkpoint-less centre dashes for orientation
-  const dashGeo = new THREE.PlaneGeometry(0.4, 2);
-  const dashMat = new THREE.MeshStandardMaterial({ color: 0xf5d442 });
-  for (let i = 0; i < n && !roadless; i += 2) {
-    const a = track.points[i]!;
-    const b = track.points[(i + 1) % n]!;
-    const pr = track.points[(i - 1 + n) % n]!;
-    const d = new THREE.Mesh(dashGeo, dashMat);
-    d.rotation.x = -Math.PI / 2;
-    d.rotation.z = Math.atan2(b.x - pr.x, b.z - pr.z);
-    d.position.set(a.x, 0.06, a.z);
-    g.add(d);
-  }
-  return g;
-}
-
-const mat = (color: number, metal = false) => new THREE.MeshStandardMaterial({ color, metalness: metal ? 0.75 : 0.1, roughness: metal ? 0.3 : 0.7 });
-const box = (w: number, h: number, l: number, color: number, x = 0, y = 0, z = 0, metal = false) => {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, l), mat(color, metal));
-  m.position.set(x, y, z);
-  return m;
-};
-
-const texLoader = new THREE.TextureLoader();
-const kartTex = new Map<string, THREE.Texture>();
-/** Driver art from the roster sheet (see scripts/extract-kart-art.sh). */
-function kartTexture(id: number, view: "f" | "b"): THREE.Texture {
-  const url = `/art/karts/k${id}${view}.png`;
-  let t = kartTex.get(url);
-  if (!t) {
-    t = texLoader.load(url);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 4;
-    kartTex.set(url, t);
-  }
-  return t;
-}
-
-// ---- Kenney "Racing Kit" race car (CC0), recoloured per character. Falls back to the sprite kart if it can't load. ----
-let kartModel: THREE.Object3D | null = null;
-const KART_SCALE = 2.5;
-let modelLoad: Promise<void> | null = null;
-export function loadKartModel(): Promise<void> {
-  modelLoad ??= new GLTFLoader()
-    .loadAsync("/models/kart.glb")
-    .then((gltf) => {
-      // recentre on the origin (the model's root node is offset) and sit the wheels on y = 0
-      const pivot = new THREE.Group();
-      pivot.add(gltf.scene);
-      pivot.scale.setScalar(KART_SCALE);
-      pivot.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(pivot);
-      gltf.scene.position.set(-(box.min.x + box.max.x) / 2 / KART_SCALE, -box.min.y / KART_SCALE, -(box.min.z + box.max.z) / 2 / KART_SCALE);
-      kartModel = pivot;
-    })
-    .catch((e) => console.warn("kart model failed to load, using fallback", e));
-  return modelLoad;
-}
-
-/** Recoloured copy of the car + a chibi 3D driver in the character's colours. Faces +z. */
 const headTex = new Map<number, THREE.CanvasTexture>();
 const HEAD_ZOOM = 0.9; // < 1 zooms the art in so the head outline reaches the edge of the ball
 /**
@@ -180,7 +71,7 @@ export function loadHeadArt(id: number): Promise<void> {
 
 function headBall(id: number, custom?: string | null): THREE.Mesh {
   const R = 0.46;
-  const geo = new THREE.SphereGeometry(R, 32, 24);
+  const geo = new THREE.SphereGeometry(R, 48, 32);
   const pos = geo.attributes.position!;
   const uv = geo.attributes.uv!;
   for (let i = 0; i < pos.count; i++) {
@@ -194,152 +85,70 @@ function headBall(id: number, custom?: string | null): THREE.Mesh {
   return m;
 }
 
-/** "Gold Chrome" store item: body paint. */
-const GOLD = 0xffc62e;
-
-function build3DKart(g: THREE.Group, characterId: number, customHead?: string | null, gold = false) {
-  const { body: bodyC, accent, trim, skin, hair, metal } = characterById(characterId).kart;
-  const car = kartModel!.clone(true);
-  const mats = new Map<string, THREE.Material>();
-  car.traverse((o) => {
-    const m = o as THREE.Mesh;
-    if (!m.isMesh) return;
-    const src = m.material as THREE.MeshStandardMaterial;
-    let c = mats.get(src.name);
-    if (!c) {
-      const n = src.clone();
-      if (src.name === "red") {
-        n.color.setHex(gold ? GOLD : bodyC);
-        if (gold) {
-          // no environment map in this scene, so a little self-light keeps the metal bright instead of going dark
-          n.metalness = 0.6;
-          n.roughness = 0.25;
-          n.emissive.setHex(0x6b4700);
-        } else if (metal) {
-          n.metalness = 0.55;
-          n.roughness = 0.35;
-        }
-      } else if (src.name === "grey") n.color.setHex(accent);
-      mats.set(src.name, n);
-      c = n;
-    }
-    m.material = c;
-  });
-  g.add(car);
-  // driver: torso + big head + hair + simple face
-  const d = new THREE.Group();
-  d.position.set(0, 0.62, -0.25);
-  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.3, 0.3, 4, 10), mat(trim));
-  torso.position.y = 0.3;
-  // head ball wrapped in the roster art: face on the front half, back of the head on the back half
-  d.add(torso, headBall(characterId, customHead));
-  for (const sx of [-0.17, 0.17]) {
-    const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.09, 0.4, 3, 8), mat(trim));
-    arm.position.set(sx * 2.1, 0.32, 0.3);
-    arm.rotation.x = Math.PI / 2.6;
-    d.add(arm);
+/** Soft dark patch under the kart: grounds it where the shadow map is too coarse. */
+let blobMat: THREE.MeshBasicMaterial | null = null;
+function contactShadow(): THREE.Mesh {
+  if (!blobMat) {
+    const cv = document.createElement("canvas");
+    cv.width = cv.height = 64;
+    const c = cv.getContext("2d")!;
+    const gr = c.createRadialGradient(32, 32, 4, 32, 32, 32);
+    gr.addColorStop(0, "rgba(0,0,0,.8)");
+    gr.addColorStop(0.55, "rgba(0,0,0,.5)");
+    gr.addColorStop(1, "rgba(0,0,0,0)");
+    c.fillStyle = gr;
+    c.fillRect(0, 0, 64, 64);
+    blobMat = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -3 });
   }
-  g.add(d);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(2.9, 3.9), blobMat);
+  m.rotation.x = -Math.PI / 2;
+  m.position.y = 0.07;
+  return m;
 }
 
-const SPRITE = 2.8; // standee size in world units (kart + wheels are ~2.7 wide)
-const HALF_L = 1.15; // proxy kart half length: standees stand just outside both ends
-
-/**
- * A character's kart. Faces +z.
- *  - two "cardboard standees" cut from the roster art: the FRONT view faces forward, the BACK view faces backward
- *    (the chase camera sees the back view almost all the time)
- *  - a lean 3D proxy (body, big wheels, torso, head in skin/hair colors) that shows through at the sides, where
- *    the standees are edge-on and fade out. See updateKartLook().
- */
+/** A character's kart with its driver, facing +z. The body tilts on its own (see animateKart). */
 export function buildKartMesh(characterId: number, customHead?: string | null, gold = false): THREE.Group {
   const g = new THREE.Group();
-  const { trim, skin, hair } = characterById(characterId).kart;
-  const bodyC = gold ? GOLD : characterById(characterId).kart.body;
-  const metal = gold || characterById(characterId).kart.metal;
-  if (kartModel) build3DKart(g, characterId, customHead, gold);
-  else {
-    // proxy kart (hidden while a standee is facing the camera)
-    const proxy = new THREE.Group();
-    g.add(proxy);
-    g.userData.proxy = proxy;
-    proxy.add(box(1.5, 0.5, HALF_L * 2, bodyC, 0, 0.6, 0, metal));
-    proxy.add(box(1.0, 0.25, 0.8, trim, 0, 0.9, HALF_L - 0.1)); // hood
-    const wheelGeo = new THREE.CylinderGeometry(0.5, 0.5, 0.5, 14);
-    wheelGeo.rotateZ(Math.PI / 2);
-    const wheelMat = mat(0x151515);
-    for (const [x, z] of [[-1.0, 0.85], [1.0, 0.85], [-1.0, -0.85], [1.0, -0.85]] as const) {
-      const w = new THREE.Mesh(wheelGeo, wheelMat);
-      w.position.set(x, 0.5, z);
-      proxy.add(w);
-    }
-    proxy.add(box(0.8, 0.6, 0.5, trim, 0, 1.15, -0.15)); // torso
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.46, 14, 10), mat(skin));
-    head.position.set(0, 1.78, -0.1);
-    const hairCap = new THREE.Mesh(new THREE.SphereGeometry(0.49, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55), mat(hair));
-    hairCap.position.copy(head.position);
-    hairCap.rotation.x = -0.25; // hair sweeps back
-    proxy.add(head, hairCap);
-
-    // standees
-    const mk = (view: "f" | "b") => {
-      const m = new THREE.Mesh(
-        new THREE.PlaneGeometry(SPRITE, SPRITE),
-        new THREE.MeshBasicMaterial({ map: kartTexture(characterId, view), transparent: true, depthWrite: false, opacity: view === "b" ? 1 : 0 }),
-      );
-      m.position.set(0, SPRITE / 2, view === "f" ? HALF_L + 0.12 : -HALF_L - 0.12);
-      if (view === "b") m.rotation.y = Math.PI;
-      m.renderOrder = 2;
-      return m;
-    };
-    const front = mk("f");
-    const back = mk("b");
-    g.add(front, back);
-    g.userData.front = front;
-    g.userData.back = back;
-
-  }
+  const body = buildKartBody(characterId, gold);
+  const head = headBall(characterId, customHead);
+  head.position.set(0, 1.6, -0.25);
+  head.castShadow = true;
+  body.add(head);
+  g.add(body, contactShadow());
+  g.userData.body = body;
 
   // effects, toggled from snapshot state
-  const shield = new THREE.Mesh(new THREE.SphereGeometry(2.3, 20, 14), new THREE.MeshBasicMaterial({ color: 0x66ccff, transparent: true, opacity: 0.28, depthWrite: false }));
-  shield.position.y = 1.2;
+  const shield = new THREE.Mesh(new THREE.SphereGeometry(2.3, 48, 32), shieldMaterial(0x59b8ff));
+  shield.position.y = 1.0;
   shield.visible = false;
-  const flame = new THREE.Mesh(new THREE.ConeGeometry(0.5, 2.2, 10), new THREE.MeshBasicMaterial({ color: 0xff9020 }));
-  flame.rotation.x = -Math.PI / 2; // tip points backwards (-z)
-  flame.position.set(0, 0.6, -HALF_L - 1.7);
-  flame.visible = false;
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(1.1, 0.09, 8, 28), new THREE.MeshBasicMaterial({ color: 0xc040ff }));
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.85, 0.045, 10, 48), new THREE.MeshBasicMaterial({ color: new THREE.Color(0xc040ff).multiplyScalar(2.5) }));
   ring.rotation.x = Math.PI / 2;
-  ring.position.y = 3.0;
+  ring.position.y = 2.6;
   ring.visible = false;
-  const ice = new THREE.Mesh(new THREE.BoxGeometry(2.4, 1.2, HALF_L * 2 + 0.4), new THREE.MeshBasicMaterial({ color: 0x70c8ff, transparent: true, opacity: 0.4, depthWrite: false }));
-  ice.position.y = 0.7;
+  const ice = new THREE.Mesh(new THREE.IcosahedronGeometry(1.75, 1).scale(0.95, 0.62, 1.15), new THREE.MeshPhysicalMaterial({ color: 0xa8e0ff, transparent: true, opacity: 0.45, roughness: 0.08, clearcoat: 1, flatShading: true, depthWrite: false }));
+  ice.position.y = 0.75;
   ice.visible = false;
-  g.add(shield, flame, ring, ice);
+  g.add(shield, ring, ice);
   g.userData.shield = shield;
-  g.userData.flame = flame;
   g.userData.ring = ring;
   g.userData.ice = ice;
   return g;
 }
 
-const smooth = (a: number, b: number, x: number) => {
-  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
-  return t * t * (3 - 2 * t);
-};
-
-/** Show the standee facing the camera (front or back view) and fade both out when seen from the side. */
-export function updateKartLook(kart: THREE.Group, cam: THREE.Vector3) {
-  if (!kart.userData.front) return; // real 3D kart: nothing to fade
-  const dx = cam.x - kart.position.x;
-  const dz = cam.z - kart.position.z;
-  const len = Math.hypot(dx, dz) || 1;
-  const d = (dx * Math.sin(kart.rotation.y) + dz * Math.cos(kart.rotation.y)) / len; // >0: camera in front of the kart
-  const f = smooth(0.25, 0.45, d);
-  const b = smooth(0.25, 0.45, -d);
-  ((kart.userData.front as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = f;
-  ((kart.userData.back as THREE.Mesh).material as THREE.MeshBasicMaterial).opacity = b;
-  (kart.userData.proxy as THREE.Group).visible = Math.max(f, b) < 0.6; // the standee already shows the wheels and the driver
+/** Energy bubble: bright at the rim, almost clear in the middle. */
+function shieldMaterial(color: number) {
+  return new THREE.ShaderMaterial({
+    uniforms: { uC: { value: new THREE.Color(color) }, uT: { value: 0 } },
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    vertexShader: "varying vec3 vN,vV,vP;void main(){vP=position;vec4 p=modelViewMatrix*vec4(position,1.);vN=normalize(normalMatrix*normal);vV=normalize(-p.xyz);gl_Position=projectionMatrix*p;}",
+    fragmentShader: `uniform vec3 uC;uniform float uT;varying vec3 vN,vV,vP;void main(){float f=pow(1.-abs(dot(normalize(vN),normalize(vV))),2.6);
+      float w=.5+.5*sin(vP.y*9.-uT*5.);gl_FragColor=vec4(uC*(f*1.7+.06+.05*w),1.);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+      }`,
+  });
 }
 
 const avatarImgs = new Map<number, HTMLImageElement>();
@@ -402,41 +211,64 @@ export function makeNameplate(name: string, characterId: number): THREE.Sprite {
   return sprite;
 }
 
-export function setKartEffects(kart: THREE.Group, fx: { shield?: boolean; boosting?: boolean; confused?: boolean; slowed?: boolean }, t = 0) {
-  (kart.userData.shield as THREE.Mesh).visible = !!fx.shield;
-  (kart.userData.flame as THREE.Mesh).visible = !!fx.boosting;
+export function setKartEffects(kart: THREE.Group, fx: { shield?: boolean; confused?: boolean; slowed?: boolean }, t = 0) {
+  const shield = kart.userData.shield as THREE.Mesh;
+  shield.visible = !!fx.shield;
+  (shield.material as THREE.ShaderMaterial).uniforms.uT!.value = t;
   const ring = kart.userData.ring as THREE.Mesh;
   ring.visible = !!fx.confused;
-  ring.rotation.z = t * 8;
+  ring.rotation.set(Math.PI / 2 + Math.sin(t * 5) * 0.25, Math.cos(t * 5) * 0.25, 0);
   (kart.userData.ice as THREE.Mesh).visible = !!fx.slowed;
 }
 
-/** Floating item box. */
+/** Floating item box: a glass cube in a metal frame around a glowing core. The shapes are shared by all boxes. */
+let boxParts: [THREE.BufferGeometry, THREE.Material][] | null = null;
 export function buildItemBox(): THREE.Group {
+  if (!boxParts) {
+    const S = 1.5;
+    const bars: THREE.BufferGeometry[] = [];
+    for (const a of [-1, 1]) for (const b of [-1, 1]) for (const r of [0, 1, 2]) {
+      const g = new RoundedBoxGeometry(S + 0.1, 0.1, 0.1, 2, 0.03).translate(0, (a * S) / 2, (b * S) / 2);
+      if (r === 1) g.rotateZ(Math.PI / 2);
+      if (r === 2) g.rotateY(Math.PI / 2);
+      bars.push(g);
+    }
+    boxParts = [
+      [mergeGeometries(bars), new THREE.MeshStandardMaterial({ color: 0xdfe6ea, metalness: 1, roughness: 0.22 })],
+      [new THREE.IcosahedronGeometry(0.42, 0), new THREE.MeshStandardMaterial({ color: 0xffb020, emissive: 0xff9a10, emissiveIntensity: 2.4, roughness: 0.3, flatShading: true })],
+      [new THREE.BoxGeometry(S, S, S), new THREE.MeshPhysicalMaterial({ color: 0x39b8ff, transparent: true, opacity: 0.32, roughness: 0.05, clearcoat: 1, depthWrite: false })],
+    ];
+  }
   const g = new THREE.Group();
-  const cube = new THREE.Mesh(
-    new THREE.BoxGeometry(1.7, 1.7, 1.7),
-    new THREE.MeshStandardMaterial({ color: 0x35d0ff, emissive: 0x1a6aa0, transparent: true, opacity: 0.8 }),
-  );
-  const inner = new THREE.Mesh(new THREE.OctahedronGeometry(0.7), new THREE.MeshStandardMaterial({ color: 0xffe066, emissive: 0xaa8800 }));
-  g.add(cube, inner);
+  for (const [geo, m] of boxParts) {
+    const o = new THREE.Mesh(geo, m);
+    o.castShadow = !m.transparent;
+    g.add(o);
+  }
   g.position.y = 1.4;
   return g;
 }
 
+const cast = <T extends THREE.Object3D>(g: T): T => {
+  g.traverse((o) => (o.castShadow = true));
+  return g;
+};
+
 export function buildMissile(): THREE.Group {
   const g = new THREE.Group();
-  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 1.8, 10), new THREE.MeshStandardMaterial({ color: 0xeeeeee }));
-  body.rotation.x = Math.PI / 2;
-  const tip = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.6, 10), new THREE.MeshStandardMaterial({ color: 0xd33333 }));
-  tip.rotation.x = Math.PI / 2;
-  tip.position.z = 1.2;
-  const fire = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.9, 8), new THREE.MeshBasicMaterial({ color: 0xffa030 }));
-  fire.rotation.x = -Math.PI / 2;
-  fire.position.z = -1.3;
-  g.add(body, tip, fire);
+  const shell = new THREE.MeshPhysicalMaterial({ color: 0xe9ebe8, roughness: 0.35, clearcoat: 0.6 });
+  const red = new THREE.MeshPhysicalMaterial({ color: 0xb01414, roughness: 0.3, clearcoat: 1 });
+  const dark = new THREE.MeshStandardMaterial({ color: 0x2a2c30, roughness: 0.4, metalness: 0.9 });
+  // body with an ogive nose, turned on a lathe
+  const prof = (p: [number, number][]) => new THREE.LatheGeometry(p.map(([r, y]) => new THREE.Vector2(r, y)), 28).rotateX(Math.PI / 2);
+  g.add(new THREE.Mesh(prof([[0.2, -0.95], [0.24, -0.85], [0.24, 0.7]]), shell), new THREE.Mesh(prof([[0.241, 0.68], [0.235, 0.9], [0.19, 1.15], [0.11, 1.38], [0, 1.52]]), red), new THREE.Mesh(prof([[0.242, 0.3], [0.246, 0.34], [0.246, 0.44], [0.242, 0.48]]), red), new THREE.Mesh(prof([[0.12, -0.9], [0.19, -1.12], [0.17, -1.12], [0.05, -0.92]]), dark));
+  for (let i = 0; i < 4; i++) {
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.34, 0.42).translate(0, 0.38, -0.72), red);
+    fin.rotation.z = (i * Math.PI) / 2 + Math.PI / 4;
+    g.add(fin);
+  }
   g.position.y = 0.9;
-  return g;
+  return cast(g);
 }
 
 /** Shahed-136 style loitering drone: slim fuselage, big delta wing with tip fins, pusher prop at the back. Faces +z. */
@@ -468,20 +300,26 @@ export function buildDrone(): THREE.Group {
   prop.position.z = -1.92;
   g.add(hub, prop);
   g.userData.prop = prop;
-  return g;
+  return cast(g);
 }
 
-/** Short orange fireball where a missile/drone blew up. Remove it when `update` returns false. */
-export function buildExplosion(): THREE.Mesh {
-  const m = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 10), new THREE.MeshBasicMaterial({ color: 0xffa030, transparent: true, opacity: 0.9, depthWrite: false }));
-  m.userData.age = 0;
-  return m;
-}
-
+/** Oil slick: an irregular black puddle that mirrors the sky, with a faint rainbow film. */
+let oil: [THREE.BufferGeometry, THREE.Material] | null = null;
 export function buildOil(): THREE.Mesh {
-  const m = new THREE.Mesh(new THREE.CircleGeometry(2, 20), new THREE.MeshStandardMaterial({ color: 0x0a0a10, roughness: 0.15, metalness: 0.6 }));
+  if (!oil) {
+    const sh = new THREE.Shape();
+    for (let i = 0; i <= 48; i++) {
+      const a = (i / 48) * Math.PI * 2;
+      const r = 1.85 + 0.22 * Math.sin(a * 3 + 1) + 0.13 * Math.sin(a * 5) + 0.06 * Math.sin(a * 11);
+      if (i) sh.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+      else sh.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    oil = [new THREE.ShapeGeometry(sh), new THREE.MeshPhysicalMaterial({ color: 0x050507, roughness: 0.04, metalness: 0.1, iridescence: 1, iridescenceIOR: 1.6, iridescenceThicknessRange: [150, 520], clearcoat: 1, polygonOffset: true, polygonOffsetFactor: -4 })];
+  }
+  const m = new THREE.Mesh(...oil);
+  m.receiveShadow = true;
   m.rotation.x = -Math.PI / 2;
-  m.position.y = 0.08;
+  m.position.y = 0.075;
   return m;
 }
 

@@ -10,6 +10,8 @@ const KNOB = 64;
 const DEAD = 0.12;
 
 let root: HTMLDivElement | null = null;
+let shown = false;
+let dropStick = () => {}; // forget the finger on the joystick
 let itemBtn: HTMLDivElement | null = null;
 let specialBtn: HTMLDivElement | null = null;
 
@@ -53,11 +55,13 @@ function build(): HTMLDivElement {
     const travel = (SIZE - KNOB) / 2;
     knob.style.transform = `translate(${dx * travel}px,${dy * travel}px)`;
   };
-  const release = (e: PointerEvent) => {
-    if (e.pointerId !== active) return;
+  dropStick = () => {
     active = null;
     state.x = state.y = 0;
     knob.style.transform = "";
+  };
+  const release = (e: PointerEvent) => {
+    if (e.pointerId === active) dropStick();
   };
   base.addEventListener("pointerdown", (e) => {
     if (active !== null) return;
@@ -101,12 +105,14 @@ function build(): HTMLDivElement {
   return el;
 }
 
+/** Cheap to call every frame. Hiding also lets go of anything still held, so nothing sticks into the next race. */
 export function setTouchControlsVisible(visible: boolean) {
-  if (!isTouchDevice) return;
+  if (!isTouchDevice || visible === shown) return;
+  shown = visible;
   root ??= build();
   root.style.display = visible ? "block" : "none";
   if (!visible) {
-    state.x = state.y = 0;
+    dropStick();
     state.item = false;
     state.special = false;
   }

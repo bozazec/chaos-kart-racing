@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { Cosmetic, Phase, type PhaseId } from "@kart/shared";
 import { buildKartMesh } from "./scene";
+import { currentEnv } from "./gfx";
 
 /**
  * Looks of the store items (see shared/cosmetics.ts). Rendering only: nothing here feeds back into the game.
@@ -487,7 +488,6 @@ export class CosmeticsFx {
 
   private make(kart: THREE.Group, mask: number): SlotFx {
     const s: SlotFx = { kart, mask, parts: [], crownY: 0 };
-    const sprite = !!kart.userData.front; // fallback sprite kart: its driver sits a little higher
     const hang = (o: THREE.Object3D) => {
       kart.add(o);
       s.parts.push(o);
@@ -495,8 +495,8 @@ export class CosmeticsFx {
     if (mask & Cosmetic.Underglow) hang((s.glow = buildGlow()));
     if (mask & Cosmetic.Crown) {
       s.crown = buildCrown();
-      s.crownY = sprite ? 2.45 : 2.22;
-      s.crown.position.set(0, s.crownY, sprite ? -0.1 : -0.25);
+      s.crownY = 2.22;
+      s.crown.position.set(0, s.crownY, -0.25);
       hang(s.crown);
     }
     if (mask & Cosmetic.Flag) {
@@ -610,6 +610,8 @@ export function renderCosmeticThumb(renderer: THREE.WebGLRenderer, bit: number, 
   try {
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x18224a);
+    scene.environment = currentEnv();
+    scene.environmentIntensity = 0.6;
     scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.4));
     const sun = new THREE.DirectionalLight(0xffffff, 1.3);
     sun.position.set(3, 8, -6);
